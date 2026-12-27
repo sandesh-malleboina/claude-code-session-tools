@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Remember which Claude Code conversations are open, and reopen them (each in its own Konsole window).
+#
+#   claude-sessions list                 show the open sessions
+#   claude-sessions save [--pending]     write them to ~/.claude/session-restore/sessions.tsv
+#                                        (--pending: also reopen them automatically at the next login)
+#   claude-sessions restore              reopen the saved sessions now
+#   claude-sessions autostart            what runs at login: restore once if a restart was planned
+#
+# A session gets a first message after reopening only if ~/.claude/session-restore/prompt-<id>.txt exists.
+set -u
+D="$HOME/.claude/session-restore"; mkdir -p "$D"
+CLAUDE_BIN="$HOME/.local/bin/claude"
+list() {
+	python3 - <<'PYEOF'
+import glob, json, os
+best = {}
+for f in glob.glob(os.path.expanduser('~/.claude/sessions/*.json')):
+    try: d = json.load(open(f))
+    except Exception: continue
+    pid = d.get('pid')
+    if d.get('kind') not in ('interactive', 'bg') or not os.path.exists(f'/proc/{pid}') or not d.get('name'): continue
+    if d['name'] == d['sessionId'][:8]: continue             # unnamed helper session, nothing to bring back
+    # One conversation can show up twice (the terminal, and a second id it moved to): keep the id
+    # whose conversation log was written most recently.
+    logs = glob.glob(os.path.expanduser(f"~/.claude/projects/*/{d['sessionId']}.jsonl"))
+    rank = os.path.getmtime(logs[0]) if logs else 0
+    if d['name'] not in best or rank > best[d['name']][0]:
+        best[d['name']] = (rank, d)
+for name, (_, d) in sorted(best.items()):
+    print('\t'.join([d['sessionId'], d.get('cwd') or os.path.expanduser('~'), name.replace('\t', ' '), str(d.get('status'))]))
+PYEOF
+}
+case "${1:-list}" in
+list) list | awk -F'\t' '{printf "%-38s %-6s %s  (%s)\n", $1, $4, $3, $2}';;
+save)
+	list > "$D/sessions.tsv.new" && mv "$D/sessions.tsv.new" "$D/sessions.tsv"
+	date '+%F %T' > "$D/saved-at"
+	[ "${2:-}" = "--pending" ] && touch "$D/pending"
+	echo "saved $(wc -l < "$D/sessions.tsv") sessions to $D/sessions.tsv$([ -e "$D/pending" ] && echo ' (will reopen at next login)')"
+	;;
+restore)
+	[ -s "$D/sessions.tsv" ] || { echo "nothing saved"; exit 1; }
+	while IFS=$'\t' read -r sid cwd name _; do
+		open=no
+		for f in "$HOME"/.claude/sessions/*.json; do
+			[ -e "$f" ] && grep -q "\"sessionId\":\"$sid\"" "$f" && kill -0 "$(basename "$f" .json)" 2>/dev/null && open=yes
+		done
+		[ $open = yes ] && { echo "already open: $name"; continue; }
+		args=(--resume "$sid")
+		[ -s "$D/prompt-$sid.txt" ] && args+=("$(cat "$D/prompt-$sid.txt")")
+		setsid -f konsole --workdir "$cwd" -p tabtitle="$name" -e "$CLAUDE_BIN" "${args[@]}" >/dev/null 2>&1
+		echo "reopened: $name ($sid)"
+		sleep 4
+	done < "$D/sessions.tsv"
+	;;
+autostart)
+	[ -e "$D/pending" ] || exit 0
+	rm -f "$D/pending"
+	for _ in $(seq 1 30); do nmcli -t -f STATE general 2>/dev/null | grep -q '^connected' && break; sleep 2; done
+	sleep 8
+	"$HOME/ps5-linux/bin/ps5-healthcheck" > "$D/healthcheck-after-restart.txt" 2>&1
+	"$0" restore > "$D/restore.log" 2>&1
+	verdict=$(grep -m1 '^RESULT:' "$D/healthcheck-after-restart.txt" 2>/dev/null)
+	command -v notify-send >/dev/null && notify-send -a "Claude Code" -u critical "Claude sessions reopened after the restart" "$(grep -c '^reopened' "$D/restore.log") windows are back. Each one asks 'Trust this folder?' - press the DOWN arrow, then ENTER (Yes). Health check: ${verdict:-not run}" 2>/dev/null
+	;;
+*) sed -n '2,10p' "$0"; exit 2;;
+esac

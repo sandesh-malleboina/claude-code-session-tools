@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# Safety net for long Claude Code tasks that get cut off by the 5-hour usage limit.
+#
+# Claude Code itself continues a cut-off task when the limit resets ("set to continue automatically
+# at <time>") - as long as that session's terminal is still open. That is the part that works unattended.
+# This tool covers the other case: the terminal was closed (or the machine restarted) while the task
+# was waiting. It cannot restart Claude by itself (Claude Code does not allow unattended sessions in
+# the home folder), so after the reset time it shows a desktop notification with the exact command
+# to type to carry on.
+#
+#   claude-resume-after-limit arm [note...]     mark the CURRENT Claude session (run by Claude itself)
+#   claude-resume-after-limit disarm [id|all]   forget it (default: the current session)
+#   claude-resume-after-limit status            show what is armed
+#   claude-resume-after-limit tick              what the timer runs every 5 minutes
+set -u
+STATE="${CLAUDE_RESUME_STATE:-$HOME/.claude/resume-after-limit}"
+PROJECTS="${CLAUDE_PROJECTS_DIR:-$HOME/.claude/projects}"
+SESSIONS="$HOME/.claude/sessions"
+CLAUDE_BIN="${CLAUDE_BIN:-$HOME/.local/bin/claude}"
+LOG="$STATE/watchdog.log"
+mkdir -p "$STATE"
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*" | tee -a "$LOG"; }
+transcript() { ls "$PROJECTS"/*/"$1".jsonl 2>/dev/null | head -1; }
+# pid of a live Claude process that has this conversation open, if any
+live_pid() {
+	local f pid
+	for f in "$SESSIONS"/*.json; do
+		[ -e "$f" ] || continue
+		grep -q "\"sessionId\":\"$1\"" "$f" || continue
+		pid=$(basename "$f" .json)
+		kill -0 "$pid" 2>/dev/null && { echo "$pid"; return 0; }
+	done
+	return 1
+}
+# Folder the conversation belongs to (a conversation can only be resumed from its own folder).
+session_cwd() {
+	local f t
+	for f in "$SESSIONS"/*.json; do
+		[ -e "$f" ] && grep -q "\"sessionId\":\"$1\"" "$f" && { sed -n 's/.*"cwd":"\([^"]*\)".*/\1/p' "$f" | head -1; return; }
+	done
+	t=$(transcript "$1"); [ -n "$t" ] && grep -m1 -o '"cwd":"[^"]*"' "$t" | head -1 | sed 's/"cwd":"\(.*\)"/\1/'
+}
+# Reads the conversation log: prints "RESETS_AT=<epoch|0> INTERRUPTED=<yes|no>".
+# INTERRUPTED=yes means the last thing that happened was the limit refusal: nothing ran after it.
+limit_state() {
+	python3 - "$1" <<'PY'
+import json, sys
+resets, last_limit, last_work = 0, -1, -1
+try:
+    with open(sys.argv[1], errors='replace') as f:
+        for i, line in enumerate(f):
+            if '"quotaLimits"' in line and 'rejected' in line:
+                try:
+                    q = json.loads(line).get('quotaLimits') or {}
+                    if q.get('status') == 'rejected':
+                        resets = int(q.get('resetsAt') or resets); last_limit = i; continue
+                except Exception:
+                    pass
+            if 'Usage limit reached' in line and '"type":"system"' in line.replace(' ', ''):
+                last_limit = max(last_limit, i); continue
+            if 'Continuing automatically' in line or '"type":"assistant"' in line.replace(' ', ''):
+                last_work = i
+except OSError:
+    pass
+print(f"RESETS_AT={resets} INTERRUPTED={'yes' if last_limit >= 0 and last_limit > last_work else 'no'}")
+PY
+}
+remind() {  # $1 session  $2 cwd  $3 note
+	local msg="The usage limit has reset, but the terminal that was running this task is closed. To continue it, open a terminal and run:   cd $2 && claude --resume $1"
+	[ -n "$3" ] && msg="$msg     (task: $3)"
+	log "REMINDER for $1: $msg"
+	[ -n "${DRY_RUN:-}" ] && return 0
+	command -v notify-send >/dev/null && notify-send -a "Claude Code" -u critical "Claude task is waiting for you" "$msg" 2>/dev/null
+	return 0
+}
+cmd="${1:-status}"; shift 2>/dev/null || true
+case "$cmd" in
+arm)
+	sid="${CLAUDE_CODE_SESSION_ID:-}"; [ -n "$sid" ] || { echo "arm must be run from inside a Claude Code session" >&2; exit 2; }
+	cwd=$(session_cwd "$sid"); [ -n "$cwd" ] || cwd=$PWD
+	{ echo "SESSION=$sid"; echo "CWD=$cwd"; echo "ARMED_AT=$(date +%s)"; echo "TRIES=0"; printf 'NOTE=%s\n' "$(printf '%s' "$*" | tr '\n' ' ')"; } > "$STATE/$sid.armed"
+	log "armed $sid ($cwd): $*"
+	;;
+disarm)
+	t="${1:-${CLAUDE_CODE_SESSION_ID:-}}"
+	if [ "$t" = all ]; then rm -f "$STATE"/*.armed; log "disarmed all"; else rm -f "$STATE/$t.armed"; log "disarmed $t"; fi
+	;;
+status)
+	ls "$STATE"/*.armed >/dev/null 2>&1 || { echo "nothing armed"; exit 0; }
+	for a in "$STATE"/*.armed; do
+		sid=$(sed -n 's/^SESSION=//p' "$a"); tr_=$(transcript "$sid"); st=$( [ -n "$tr_" ] && limit_state "$tr_" || echo "RESETS_AT=0 INTERRUPTED=unknown")
+		r=${st#RESETS_AT=}; r=${r%% *}
+		echo "$sid  open-in-terminal=$(live_pid "$sid" >/dev/null && echo yes || echo no)  ${st#* }  resets=$([ "$r" -gt 0 ] 2>/dev/null && date -d "@$r" '+%F %H:%M' || echo unknown)  note: $(sed -n 's/^NOTE=//p' "$a" | cut -c1-80)"
+	done
+	;;
+tick)
+	now=$(date +%s)
+	for a in "$STATE"/*.armed; do
+		[ -e "$a" ] || continue
+		sid=$(sed -n 's/^SESSION=//p' "$a"); cwd=$(sed -n 's/^CWD=//p' "$a"); armed=$(sed -n 's/^ARMED_AT=//p' "$a"); tries=$(sed -n 's/^TRIES=//p' "$a"); note=$(sed -n 's/^NOTE=//p' "$a")
+		if [ $((now - armed)) -gt 86400 ]; then log "$sid armed more than a day ago - dropping"; rm -f "$a"; continue; fi
+		if live_pid "$sid" >/dev/null; then continue; fi          # terminal still open: Claude Code continues by itself
+		tr_=$(transcript "$sid"); [ -n "$tr_" ] || { log "$sid has no conversation log - dropping"; rm -f "$a"; continue; }
+		st=$(limit_state "$tr_"); r=${st#RESETS_AT=}; r=${r%% *}
+		case "$st" in *INTERRUPTED=no*) log "$sid ended normally (not waiting on a limit) - dropping"; rm -f "$a"; continue;; esac
+		[ "$r" -gt 0 ] 2>/dev/null || r=$((armed + 18000))
+		if [ "$now" -lt $((r + 90)) ]; then continue; fi          # limit has not reset yet
+		[ "${tries:-0}" -ge 1 ] && continue                        # already reminded once; kept in "status" until it resumes
+		sed -i "s/^TRIES=.*/TRIES=1/" "$a"
+		remind "$sid" "$cwd" "$note"
+	done
+	;;
+*) sed -n '2,14p' "$0"; exit 2;;
+esac

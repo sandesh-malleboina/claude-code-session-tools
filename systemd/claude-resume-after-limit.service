@@ -1,0 +1,6 @@
+[Unit]
+Description=Remind about Claude Code tasks whose terminal was closed while waiting for the usage limit to reset
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/claude-resume-after-limit tick
